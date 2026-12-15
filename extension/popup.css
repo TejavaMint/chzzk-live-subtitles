@@ -1,0 +1,158 @@
+/* popup.css */
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  width: 320px;
+  background: #141517;
+  color: #f1f3f5;
+  font-family: "Pretendard", "Malgun Gothic", sans-serif;
+  font-size: 13px;
+}
+
+.container {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.logo-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #00ffa3;
+  box-shadow: 0 0 8px #00ffa3;
+}
+
+.header h1 {
+  font-size: 15px;
+  font-weight: 700;
+  flex: 1;
+}
+
+.tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: #00ffa3;
+  background: rgba(0, 255, 163, 0.12);
+  padding: 2px 7px;
+  border-radius: 99px;
+}
+
+.status-card {
+  background: #1e2024;
+  border: 1px solid #2b2e35;
+  border-radius: 8px;
+  padding: 9px 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.status-label {
+  color: #9aa0a6;
+  font-size: 12px;
+}
+
+.status-value {
+  color: #00ffa3;
+  font-weight: 600;
+  font-size: 12px;
+  text-align: right;
+}
+
+.row {
+  display: flex;
+  gap: 10px;
+}
+
+.row .field {
+  flex: 1;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+label {
+  font-size: 12px;
+  color: #c9cdd2;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+label small {
+  color: #7d848d;
+  font-size: 11px;
+}
+
+input[type="text"],
+select {
+  background: #1e2024;
+  border: 1px solid #2e323b;
+  border-radius: 6px;
+  color: #ffffff;
+  padding: 7px 10px;
+  font-size: 12px;
+  outline: none;
+}
+
+input[type="text"]:focus,
+select:focus {
+  border-color: #00ffa3;
+}
+
+input[type="range"] {
+  accent-color: #00ffa3;
+  cursor: pointer;
+}
+
+.checkbox-label {
+  cursor: pointer;
+  background: #1e2024;
+  border: 1px solid #2e323b;
+  border-radius: 6px;
+  padding: 7px 10px;
+}
+
+.checkbox-label input[type="checkbox"] {
+  accent-color: #00ffa3;
+  width: 15px;
+  height: 15px;
+  cursor: pointer;
+}
+
+.btn-primary {
+  margin-top: 4px;
+  padding: 10px;
+  border: none;
+  border-radius: 8px;
+  background: #00ffa3;
+  color: #0b0d0e;
+  font-weight: 700;
+  font-size: 14px;
+  cursor: pointer;
+  transition: filter 0.15s ease;
+}
+
+.btn-primary:hover {
+  filter: brightness(1.08);
+}
+
+.btn-primary.is-active {
+  background: #ff4d4f;
+  color: #ffffff;
+}

@@ -1,0 +1,19 @@
+# Python virtualenv & caches
+server/.venv/
+.venv/
+**/__pycache__/
+*.py[cod]
+
+# Runtime logs & lock files
+log/
+server/server.log
+server/.server_starting.lock
+*.log
+
+# Machine-specific generated Native Messaging manifest
+server/native_host_manifest.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/

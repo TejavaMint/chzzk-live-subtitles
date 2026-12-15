@@ -1,0 +1,66 @@
+{
+  "manifest_version": 3,
+  "name": "치지직 실시간 AI 자막 (Silero VAD + Whisper Turbo)",
+  "version": "0.3.0",
+  "description": "Silero VAD + faster-whisper large-v3-turbo (INT8) 로컬 서버를 자동 실행·종료하며 치지직 생방송 실시간 자막을 표시합니다.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAslU6eiHEXYykQqafd8aJun3ymqpFGJyXd3fe/XInFa9ZSVpPdAdMRuvUoq8Bi2jZxn1E4EPmbNbDj/p88UE8GcqjXnbpjaAtpe5U9WSXZsjtkaZjBQmru2sT1NTV9CZKP2RHPEy9uR4y90NrTyDsxx7gqMp7Cfclaj4CNyq9NJSCbBc+QureREiER7ACVOgdQy97NGeJN6XR3qkuFWR+7TDWEjLvsmg7UZndxfJszv8woDBxDyfs6+OaZf8wIMIGnZVODfyaN0xcI0K0M80anTBY40mUn+8/XSWKHlmwe2g1h2DsQqcJ9gCDHWWT1hWPd/VN3diFeHmUsMTbnsHyqQIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "tabCapture",
+    "offscreen",
+    "activeTab",
+    "tabs",
+    "storage",
+    "scripting",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "https://chzzk.naver.com/*",
+    "https://api.chzzk.naver.com/*",
+    "http://127.0.0.1:8765/*",
+    "http://localhost:8765/*"
+  ],
+  "icons": {
+    "16": "icons/icon-green-16.png",
+    "32": "icons/icon-green-32.png",
+    "48": "icons/icon-green-48.png",
+    "128": "icons/icon-green-128.png"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "치지직 실시간 자막 설정",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-green-16.png",
+      "32": "icons/icon-green-32.png",
+      "48": "icons/icon-green-48.png",
+      "128": "icons/icon-green-128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chzzk.naver.com/*"
+      ],
+      "css": [
+        "content.css"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "pcm-worklet.js"
+      ],
+      "matches": [
+        "https://chzzk.naver.com/*"
+      ]
+    }
+  ]
+}

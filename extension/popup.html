@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <title>치지직 실시간 자막</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="logo-dot"></div>
+      <h1>치지직 AI 실시간 자막</h1>
+      <span class="tag">Turbo INT8</span>
+    </header>
+
+    <div class="status-card">
+      <div class="status-label">상태</div>
+      <div id="statusText" class="status-value">대기 중</div>
+    </div>
+
+    <div class="field">
+      <label class="checkbox-label" for="autoStart">
+        <span>치지직 열면 자동 시작 (서버/자막)</span>
+        <input id="autoStart" type="checkbox" checked />
+      </label>
+    </div>
+
+    <div class="field">
+      <label for="serverUrl">로컬 서버 주소</label>
+      <input id="serverUrl" type="text" value="ws://127.0.0.1:8765/ws" />
+    </div>
+
+    <div class="row">
+      <div class="field">
+        <label for="language">음성 언어</label>
+        <select id="language">
+          <option value="ko" selected>한국어 (ko)</option>
+          <option value="ja">일본어 (ja)</option>
+          <option value="en">영어 (en)</option>
+          <option value="auto">자동 감지</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="fontSize">자막 크기 (<span id="fontSizeVal">24</span>px)</label>
+        <input id="fontSize" type="range" min="16" max="40" step="1" value="24" />
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="vadThreshold">
+        Silero VAD 민감도 (<span id="vadVal">0.50</span>)
+        <small>BGM이 크면 높이세요</small>
+      </label>
+      <input id="vadThreshold" type="range" min="0.25" max="0.80" step="0.05" value="0.50" />
+    </div>
+
+    <div class="field">
+      <label class="checkbox-label" for="streamPartial">
+        <span>실시간 단어 갱신 (말하는 도중 자막 표시)</span>
+        <input id="streamPartial" type="checkbox" checked />
+      </label>
+    </div>
+
+    <div class="field">
+      <label for="customPrompt">
+        <span>추가 힌트 단어</span>
+        <small id="channelHintLabel">현재 채널 전용</small>
+      </label>
+      <input
+        id="customPrompt"
+        type="text"
+        placeholder="예: 치지직, 롤, 발로란트, 고유명사..."
+      />
+    </div>
+
+    <button id="toggleBtn" class="btn-primary">자막 시작하기</button>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
