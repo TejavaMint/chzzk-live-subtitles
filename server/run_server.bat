@@ -54,11 +54,37 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 :VENV_READY
-echo [3/4] Checking and installing required packages...
-".venv\Scripts\python.exe" -m pip install --upgrade pip
-".venv\Scripts\python.exe" -m pip install -r requirements.txt
+set "REQ_HASH_FILE=.venv\.req_hash"
+set "REQ_HASH="
+for /f "skip=1 tokens=1" %%H in ('certutil -hashfile requirements.txt SHA256 2^>nul') do (
+    if not defined REQ_HASH set "REQ_HASH=%%H"
+)
+set "OLD_HASH="
+if exist "%REQ_HASH_FILE%" set /p OLD_HASH=<"%REQ_HASH_FILE%"
+
+set "NEED_INSTALL=0"
+if /i "%~1"=="--reinstall" set "NEED_INSTALL=1"
+if not defined OLD_HASH set "NEED_INSTALL=1"
+if /i not "%REQ_HASH%"=="%OLD_HASH%" set "NEED_INSTALL=1"
+
+if "%NEED_INSTALL%"=="1" (
+    echo [3/4] Installing or updating required packages...
+    ".venv\Scripts\python.exe" -m pip install --upgrade pip
+    ".venv\Scripts\python.exe" -m pip install -r requirements.txt
+    if errorlevel 1 (
+        echo [ERROR] Package installation failed.
+        pause
+        exit /b 1
+    )
+    if defined REQ_HASH > "%REQ_HASH_FILE%" echo %REQ_HASH%
+) else (
+    echo [3/4] Dependencies up to date ^(skipping pip install; use --reinstall to force^).
+)
 
 call "%~dp0register_auto_start.bat" --silent >nul 2>&1
+
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
 
 echo.
 echo ========================================================

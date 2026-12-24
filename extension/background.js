@@ -1,7 +1,9 @@
 // background.js - Service Worker (자동 서버 실행, 다중 탭 자동 스트리밍 및 30초 유예 하트비트)
 const NATIVE_HOST_NAME = "com.chzzk.live_subtitles";
+const DEFAULT_WS_URL = "ws://127.0.0.1:8765/ws";
 const DEFAULT_HEALTH_URL = "http://127.0.0.1:8765/health";
 const DEFAULT_HEARTBEAT_URL = "http://127.0.0.1:8765/heartbeat";
+const HEARTBEAT_ALARM_NAME = "chzzk-live-heartbeat";
 
 // tabCapture + Offscreen 세션 관리 (tabId -> { tabId, statusText })
 const offscreenSessions = new Map();
@@ -127,8 +129,20 @@ async function triggerNativeServerLaunch() {
   });
 }
 
+async function getConfiguredServerUrl() {
+  try {
+    const stored = await chrome.storage.local.get("chzzkSubSettings");
+    const s = stored && stored.chzzkSubSettings;
+    if (s && typeof s.serverUrl === "string" && s.serverUrl.trim()) {
+      return s.serverUrl.trim();
+    }
+  } catch (_) {}
+  return DEFAULT_WS_URL;
+}
+
 async function ensureLocalServerRunning(wsUrl) {
-  const baseHttp = getHttpBaseFromWs(wsUrl);
+  const effectiveUrl = wsUrl || (await getConfiguredServerUrl());
+  const baseHttp = getHttpBaseFromWs(effectiveUrl);
   const healthUrl = `${baseHttp}/health`;
   if (await isServerHealthy(healthUrl)) {
     return true;
@@ -561,9 +575,12 @@ async function connectAutoSessionWebSocket(session) {
       session.metadata = {
         ...(session.metadata || {}),
         ...freshMeta,
+        channelId: freshMeta.channelId || (session.metadata && session.metadata.channelId) || "",
         streamer: freshMeta.streamer || (session.metadata && session.metadata.streamer) || "",
         title: freshMeta.title || (session.metadata && session.metadata.title) || "",
-        openDate: freshMeta.openDate || (session.metadata && session.metadata.openDate) || ""
+        category: freshMeta.category || (session.metadata && session.metadata.category) || "",
+        openDate: freshMeta.openDate || (session.metadata && session.metadata.openDate) || "",
+        uptimeSeconds: freshMeta.uptimeSeconds || (session.metadata && session.metadata.uptimeSeconds) || 0
       };
     } catch (_) {}
   }
@@ -581,6 +598,7 @@ async function connectAutoSessionWebSocket(session) {
 
   let ws;
   try {
+    session.connectedServerUrl = serverUrl;
     ws = new WebSocket(serverUrl);
     ws.binaryType = "arraybuffer";
     session.ws = ws;
@@ -659,6 +677,7 @@ chrome.runtime.onConnect.addListener((port) => {
     tabId,
     port,
     ws: null,
+    connectedServerUrl: "",
     settings: {},
     metadata: {},
     statusText: "자동 자막 초기화 중...",
@@ -704,9 +723,11 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
-async function sendServerHeartbeat() {
+async function sendServerHeartbeat(wsUrl) {
   try {
-    await fetch(DEFAULT_HEARTBEAT_URL, { method: "POST" });
+    const effectiveUrl = wsUrl || (await getConfiguredServerUrl());
+    const heartbeatUrl = `${getHttpBaseFromWs(effectiveUrl)}/heartbeat`;
+    await fetch(heartbeatUrl, { method: "POST" });
   } catch (_) {}
 }
 
@@ -717,7 +738,11 @@ async function syncLiveTabHeartbeat() {
   } catch (_) {}
 
   if (liveTabs.length > 0) {
-    sendServerHeartbeat();
+    const wsUrl = await getConfiguredServerUrl();
+    sendServerHeartbeat(wsUrl);
+    if (chrome.alarms && chrome.alarms.create) {
+      chrome.alarms.create(HEARTBEAT_ALARM_NAME, { periodInMinutes: 0.5 });
+    }
     if (!liveHeartbeatTimer) {
       liveHeartbeatTimer = setInterval(async () => {
         try {
@@ -725,6 +750,9 @@ async function syncLiveTabHeartbeat() {
           if (tabs.length === 0) {
             clearInterval(liveHeartbeatTimer);
             liveHeartbeatTimer = null;
+            if (chrome.alarms && chrome.alarms.clear) {
+              chrome.alarms.clear(HEARTBEAT_ALARM_NAME).catch(() => {});
+            }
             return;
           }
           sendServerHeartbeat();
@@ -741,7 +769,7 @@ async function syncLiveTabHeartbeat() {
     } catch (_) {}
 
     if (autoStartEnabled) {
-      ensureLocalServerRunning();
+      ensureLocalServerRunning(wsUrl);
       for (const tab of liveTabs) {
         if (
           tab.id &&
@@ -758,6 +786,9 @@ async function syncLiveTabHeartbeat() {
     if (liveHeartbeatTimer) {
       clearInterval(liveHeartbeatTimer);
       liveHeartbeatTimer = null;
+    }
+    if (chrome.alarms && chrome.alarms.clear) {
+      chrome.alarms.clear(HEARTBEAT_ALARM_NAME).catch(() => {});
     }
   }
 }
@@ -899,13 +930,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "UPDATE_SETTINGS") {
     const settings = message.settings || {};
 
-    // 활성 자동 스트리밍 세션들에 설정 즉시 반영
+    // 활성 자동 스트리밍 세션들에 설정 즉시 반영 (서버 주소 변경 시 재연결)
     for (const [tabId, session] of autoSessions.entries()) {
+      const prevUrl =
+        session.connectedServerUrl ||
+        (session.settings && session.settings.serverUrl) ||
+        DEFAULT_WS_URL;
       session.settings = { ...session.settings, ...settings };
-      sendConfigToAutoSession(session);
+      const nextUrl =
+        (session.settings && session.settings.serverUrl) || DEFAULT_WS_URL;
+      if (nextUrl !== prevUrl) {
+        connectAutoSessionWebSocket(session);
+      } else {
+        sendConfigToAutoSession(session);
+      }
       chrome.tabs.sendMessage(tabId, {
         type: "UPDATE_STYLE",
-        fontSize: settings.fontSize
+        fontSize: settings.fontSize,
+        lockOverlay: settings.lockOverlay
       }).catch(() => {});
     }
 
@@ -920,7 +962,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       for (const tabId of offscreenSessions.keys()) {
         chrome.tabs.sendMessage(tabId, {
           type: "UPDATE_STYLE",
-          fontSize: settings.fontSize
+          fontSize: settings.fontSize,
+          lockOverlay: settings.lockOverlay
         }).catch(() => {});
       }
     }
@@ -997,6 +1040,40 @@ async function stopOffscreenForTab(tabId) {
 }
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.url && offscreenSessions.has(tabId)) {
+    const newUrl = changeInfo.url;
+    if (!newUrl.startsWith("https://chzzk.naver.com/live/")) {
+      stopOffscreenForTab(tabId);
+    } else {
+      const nextChannelId = extractChannelIdFromUrl(newUrl);
+      const offSession = offscreenSessions.get(tabId);
+      if (offSession && nextChannelId && nextChannelId !== offSession.channelId) {
+        offSession.channelId = nextChannelId;
+        offSession.streamer = "";
+        fetchTabMetadata(tabId)
+          .then((metadata) => {
+            if (!offscreenSessions.has(tabId)) return;
+            offSession.channelId = metadata.channelId || nextChannelId;
+            offSession.streamer = metadata.streamer || "";
+            chrome.runtime.sendMessage({
+              target: "offscreen",
+              type: "OFFSCREEN_UPDATE_CONFIG",
+              tabId,
+              settings: {
+                channelId: metadata.channelId || nextChannelId,
+                streamer: metadata.streamer || "",
+                category: metadata.category || "",
+                broadcastTitle: metadata.title || "",
+                openDate: metadata.openDate || "",
+                uptimeSeconds: metadata.uptimeSeconds || 0
+              }
+            }).catch(() => {});
+          })
+          .catch(() => {});
+      }
+    }
+  }
+
   if (changeInfo.url || changeInfo.status === "complete") {
     if (tab && tab.url && tab.url.startsWith("https://chzzk.naver.com/live/")) {
       syncLiveTabHeartbeat();
@@ -1005,6 +1082,14 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     }
   }
 });
+
+if (chrome.alarms && chrome.alarms.onAlarm) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm && alarm.name === HEARTBEAT_ALARM_NAME) {
+      syncLiveTabHeartbeat();
+    }
+  });
+}
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   cleanupAutoSession(tabId);

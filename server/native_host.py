@@ -8,7 +8,6 @@ import urllib.request
 
 SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
 MAIN_PY = os.path.join(SERVER_DIR, "main.py")
-SERVER_LOG = os.path.join(SERVER_DIR, "server.log")
 HEALTH_URL = "http://127.0.0.1:8765/health"
 LOCK_FILE = os.path.join(SERVER_DIR, ".server_starting.lock")
 
@@ -71,19 +70,21 @@ def ensure_server_started():
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         )
 
-    log_fh = open(SERVER_LOG, "a", encoding="utf-8")
-    try:
-        subprocess.Popen(
-            [python_exe, MAIN_PY, "--compute-type", "int8", "--idle-timeout", "30"],
-            cwd=SERVER_DIR,
-            stdin=subprocess.DEVNULL,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            close_fds=True,
-            creationflags=creationflags,
-        )
-    finally:
-        log_fh.close()
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    # main.py가 RotatingFileHandler로 server.log를 직접 관리하므로 파일 락 충돌을 피하기 위해 DEVNULL 사용
+    subprocess.Popen(
+        [python_exe, MAIN_PY, "--compute-type", "int8", "--idle-timeout", "30"],
+        cwd=SERVER_DIR,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        creationflags=creationflags,
+    )
 
     return {"ok": True, "status": "started"}
 

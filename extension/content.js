@@ -17,6 +17,9 @@
 
   // 자동 캡처 상태 변수
   let autoStartEnabled = true;
+  let lockOverlay = false;
+  let savedOverlayPos = null;
+  let detachDragListeners = null;
   let manuallyPausedOnTab = false;
   let autoPort = null;
   let autoReader = null;
@@ -56,6 +59,32 @@
     return document.body;
   }
 
+  function clampOverlayPercent(leftPct, bottomPct) {
+    const safeLeft = Math.max(10, Math.min(90, Number(leftPct) || 50));
+    const safeBottom = Math.max(2, Math.min(85, Number(bottomPct) || 8));
+    return { leftPct: safeLeft, bottomPct: safeBottom };
+  }
+
+  function applyOverlayPosition() {
+    if (!overlayEl) return;
+    if (savedOverlayPos) {
+      const clamped = clampOverlayPercent(
+        savedOverlayPos.leftPct,
+        savedOverlayPos.bottomPct
+      );
+      overlayEl.style.left = `${clamped.leftPct.toFixed(2)}%`;
+      overlayEl.style.bottom = `${clamped.bottomPct.toFixed(2)}%`;
+    } else {
+      overlayEl.style.left = "";
+      overlayEl.style.bottom = "";
+    }
+  }
+
+  function applyOverlayLock() {
+    if (!overlayEl) return;
+    overlayEl.classList.toggle("is-locked", Boolean(lockOverlay));
+  }
+
   function makeDraggable(el) {
     if (el.dataset.dragBound === "1") return;
     el.dataset.dragBound = "1";
@@ -63,35 +92,54 @@
     let dragging = false;
     let startX = 0;
     let startY = 0;
-    let origLeft = 0;
-    let origBottom = 0;
+    let origLeftPx = 0;
+    let origBottomPx = 0;
 
-    el.addEventListener("mousedown", (e) => {
+    const onMouseDown = (e) => {
+      if (lockOverlay) return;
       dragging = true;
       el.style.cursor = "grabbing";
       startX = e.clientX;
       startY = e.clientY;
       const rect = el.getBoundingClientRect();
       const parentRect = (el.parentElement || document.body).getBoundingClientRect();
-      origLeft = rect.left - parentRect.left + rect.width / 2;
-      origBottom = parentRect.bottom - rect.bottom;
+      origLeftPx = rect.left - parentRect.left + rect.width / 2;
+      origBottomPx = parentRect.bottom - rect.bottom;
       e.preventDefault();
-    });
+    };
 
-    window.addEventListener("mousemove", (e) => {
+    const onMouseMove = (e) => {
       if (!dragging) return;
+      const parentRect = (el.parentElement || document.body).getBoundingClientRect();
+      const w = Math.max(1, parentRect.width);
+      const h = Math.max(1, parentRect.height);
       const dx = e.clientX - startX;
       const dy = e.clientY - startY;
-      el.style.left = `${origLeft + dx}px`;
-      el.style.bottom = `${Math.max(12, origBottom - dy)}px`;
-    });
+      const leftPct = ((origLeftPx + dx) / w) * 100;
+      const bottomPct = ((origBottomPx - dy) / h) * 100;
+      savedOverlayPos = clampOverlayPercent(leftPct, bottomPct);
+      applyOverlayPosition();
+    };
 
-    window.addEventListener("mouseup", () => {
-      if (dragging) {
-        dragging = false;
-        el.style.cursor = "grab";
+    const onMouseUp = () => {
+      if (!dragging) return;
+      dragging = false;
+      el.style.cursor = lockOverlay ? "default" : "grab";
+      if (savedOverlayPos) {
+        chrome.storage.local.set({ chzzkOverlayPos: savedOverlayPos }).catch(() => {});
       }
-    });
+    };
+
+    el.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+
+    detachDragListeners = () => {
+      el.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      delete el.dataset.dragBound;
+    };
   }
 
   function ensureOverlay() {
@@ -114,6 +162,8 @@
       container.appendChild(overlayEl);
       overlayEl.classList.toggle("is-body-fallback", container === document.body);
     }
+    applyOverlayLock();
+    applyOverlayPosition();
     return overlayEl;
   }
 
@@ -181,11 +231,17 @@
 
     overlayEl.classList.add("is-visible");
 
+    const isPendingStatus =
+      isStatus &&
+      typeof text === "string" &&
+      (text.includes("준비 중") || text.includes("재연결 중") || text.includes("연결 중"));
+    const hideDelayMs = isPendingStatus ? 20000 : 5500;
+
     hideTimer = setTimeout(() => {
       if (overlayEl) {
         overlayEl.classList.remove("is-visible");
       }
-    }, 5500);
+    }, hideDelayMs);
   }
 
   function hideSubtitleOverlay() {
@@ -319,9 +375,10 @@
       int16Arr.byteOffset,
       int16Arr.byteLength
     );
+    const chunkSize = 0x8000;
     let binary = "";
-    for (let i = 0; i < bytes.length; i++) {
-      binary += String.fromCharCode(bytes[i]);
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
     }
     return btoa(binary);
   }
@@ -347,8 +404,10 @@
     }
   }
 
-  function stopAudioReaderOnly() {
-    clearVideoEventListeners();
+  function stopAudioReaderOnly(keepVideoListeners = false) {
+    if (!keepVideoListeners) {
+      clearVideoEventListeners();
+    }
     if (autoReader) {
       const r = autoReader;
       autoReader = null;
@@ -358,7 +417,9 @@
     }
     autoStream = null;
     capturedAudioTrack = null;
-    capturedVideoEl = null;
+    if (!keepVideoListeners) {
+      capturedVideoEl = null;
+    }
     capturedVideoSrc = "";
   }
 
@@ -402,7 +463,8 @@
       syncAutoCaptureState();
     };
     const onEmptied = () => {
-      stopAudioReaderOnly();
+      // loadedmetadata 리스너를 유지한 채 리더만 정리해 새 메타데이터 로드 즉시 복구
+      stopAudioReaderOnly(true);
       syncAutoCaptureState();
     };
 
@@ -464,9 +526,11 @@
     };
 
     const targetSampleRate = 16000;
-    const outBuffer = new Int16Array(1024);
+    // 약 96ms 분량(1536 샘플 = VAD 3윈도우) 단위로 묶어 IPC 부하 절감
+    const outBuffer = new Int16Array(1536);
     let outIndex = 0;
-    let resamplePos = 0.0;
+    let accSum = 0.0;
+    let accWeight = 0.0;
 
     (async function readAudioFrames() {
       try {
@@ -512,28 +576,41 @@
             continue;
           }
 
+          // 안티앨리어싱 연속 박스카(영역 평균) 다운샘플링
           const ratio = sr / targetSampleRate;
-          while (resamplePos < frameCount) {
-            const idx = Math.floor(resamplePos);
-            const sample = ch1 ? (ch0[idx] + ch1[idx]) * 0.5 : ch0[idx];
-            const clamped = Math.max(-1.0, Math.min(1.0, sample));
-            outBuffer[outIndex++] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+          for (let i = 0; i < frameCount; i++) {
+            const sample = ch1 ? (ch0[i] + ch1[i]) * 0.5 : ch0[i];
+            let remaining = 1.0;
 
-            if (outIndex >= outBuffer.length) {
-              try {
-                port.postMessage({
-                  type: "AUDIO_PCM",
-                  pcmBase64: int16ToBase64(outBuffer)
-                });
-              } catch (_) {
-                stopAutoVideoCapture(false);
-                return;
+            while (remaining > 0) {
+              const need = ratio - accWeight;
+              const take = Math.min(remaining, need);
+              accSum += sample * take;
+              accWeight += take;
+              remaining -= take;
+
+              if (accWeight >= ratio - 1e-9) {
+                const avg = accSum / accWeight;
+                const clamped = Math.max(-1.0, Math.min(1.0, avg));
+                outBuffer[outIndex++] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+
+                if (outIndex >= outBuffer.length) {
+                  try {
+                    port.postMessage({
+                      type: "AUDIO_PCM",
+                      pcmBase64: int16ToBase64(outBuffer)
+                    });
+                  } catch (_) {
+                    stopAutoVideoCapture(false);
+                    return;
+                  }
+                  outIndex = 0;
+                }
+                accSum = 0.0;
+                accWeight = 0.0;
               }
-              outIndex = 0;
             }
-            resamplePos += ratio;
           }
-          resamplePos -= frameCount;
         }
       } catch (_) {
       } finally {
@@ -588,6 +665,10 @@
       ensureOverlay();
       if (settings.fontSize) {
         overlayEl.style.setProperty("--chzzk-sub-font-size", `${settings.fontSize}px`);
+      }
+      if (typeof settings.lockOverlay === "boolean") {
+        lockOverlay = settings.lockOverlay;
+        applyOverlayLock();
       }
 
       const domMeta = extractDomMetadata();
@@ -754,11 +835,25 @@
 
   async function initAutoWatcher() {
     try {
-      const stored = await chrome.storage.local.get("chzzkSubSettings");
+      const stored = await chrome.storage.local.get([
+        "chzzkSubSettings",
+        "chzzkOverlayPos"
+      ]);
       const s = stored && stored.chzzkSubSettings;
       autoStartEnabled = !s || s.autoStart !== false;
-      if (s && s.fontSize && overlayEl) {
-        overlayEl.style.setProperty("--chzzk-sub-font-size", `${s.fontSize}px`);
+      lockOverlay = Boolean(s && s.lockOverlay);
+      if (stored && stored.chzzkOverlayPos) {
+        savedOverlayPos = clampOverlayPercent(
+          stored.chzzkOverlayPos.leftPct,
+          stored.chzzkOverlayPos.bottomPct
+        );
+      }
+      if (overlayEl) {
+        if (s && s.fontSize) {
+          overlayEl.style.setProperty("--chzzk-sub-font-size", `${s.fontSize}px`);
+        }
+        applyOverlayLock();
+        applyOverlayPosition();
       }
     } catch (_) {
       autoStartEnabled = true;
@@ -769,9 +864,19 @@
   }
 
   function handleStorageChanged(changes, areaName) {
-    if (areaName !== "local" || !changes.chzzkSubSettings) return;
+    if (areaName !== "local") return;
+    if (changes.chzzkOverlayPos) {
+      const pos = changes.chzzkOverlayPos.newValue;
+      savedOverlayPos = pos
+        ? clampOverlayPercent(pos.leftPct, pos.bottomPct)
+        : null;
+      applyOverlayPosition();
+    }
+    if (!changes.chzzkSubSettings) return;
     const newVal = changes.chzzkSubSettings.newValue || {};
     autoStartEnabled = newVal.autoStart !== false;
+    lockOverlay = Boolean(newVal.lockOverlay);
+    applyOverlayLock();
     if (newVal.fontSize && overlayEl) {
       overlayEl.style.setProperty("--chzzk-sub-font-size", `${newVal.fontSize}px`);
     }
@@ -779,6 +884,12 @@
       stopAutoVideoCapture(true);
     } else if (autoStartEnabled && !manuallyPausedOnTab && !autoPort && isLiveBroadcastUrl()) {
       startAutoVideoCapture();
+    }
+  }
+
+  function handleViewportResize() {
+    if (overlayEl) {
+      applyOverlayPosition();
     }
   }
 
@@ -857,6 +968,10 @@
       if (message.fontSize) {
         overlayEl.style.setProperty("--chzzk-sub-font-size", `${message.fontSize}px`);
       }
+      if (typeof message.lockOverlay === "boolean") {
+        lockOverlay = message.lockOverlay;
+        applyOverlayLock();
+      }
       return false;
     }
 
@@ -867,6 +982,7 @@
   }
 
   document.addEventListener("fullscreenchange", handleFullscreenChange);
+  window.addEventListener("resize", handleViewportResize);
   window.addEventListener("pagehide", handlePageHide);
   window.addEventListener("beforeunload", handlePageHide);
   chrome.storage.onChanged.addListener(handleStorageChanged);
@@ -880,7 +996,14 @@
       watcherTimer = null;
     }
     stopAutoVideoCapture(false);
+    if (typeof detachDragListeners === "function") {
+      try {
+        detachDragListeners();
+      } catch (_) {}
+      detachDragListeners = null;
+    }
     document.removeEventListener("fullscreenchange", handleFullscreenChange);
+    window.removeEventListener("resize", handleViewportResize);
     window.removeEventListener("pagehide", handlePageHide);
     window.removeEventListener("beforeunload", handlePageHide);
     try {

@@ -19,7 +19,9 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import re
+import threading
 import time
 from typing import Deque, Dict, List, Optional, Tuple
 import urllib.request
@@ -28,24 +30,88 @@ import ctranslate2
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 import numpy as np
-import torch
 import uvicorn
 
 from faster_whisper import WhisperModel
-from silero_vad import load_silero_vad
+from faster_whisper.vad import get_vad_model
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%H:%M:%S",
-)
-logger = logging.getLogger("chzzk-subtitle-server")
+SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+LOCK_FILE = os.path.join(SERVER_DIR, ".server_starting.lock")
+LOG_FILE = os.path.join(SERVER_DIR, "server.log")
+BASE_LOG_DIR = os.path.abspath(os.path.join(SERVER_DIR, "..", "log"))
+
+
+def setup_logging() -> logging.Logger:
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    fmt = logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    has_file_handler = any(
+        isinstance(h, RotatingFileHandler)
+        and os.path.abspath(getattr(h, "baseFilename", "")) == os.path.abspath(LOG_FILE)
+        for h in root.handlers
+    )
+    if not has_file_handler:
+        fh = RotatingFileHandler(
+            LOG_FILE,
+            maxBytes=5 * 1024 * 1024,
+            backupCount=2,
+            encoding="utf-8",
+        )
+        fh.setFormatter(fmt)
+        root.addHandler(fh)
+
+    if sys.stderr is not None:
+        has_stream_handler = any(
+            type(h) is logging.StreamHandler for h in root.handlers
+        )
+        if not has_stream_handler:
+            sh = logging.StreamHandler(sys.stderr)
+            sh.setFormatter(fmt)
+            root.addHandler(sh)
+
+    return logging.getLogger("chzzk-subtitle-server")
+
+
+logger = setup_logging()
 
 SAMPLE_RATE = 16000
-VAD_WINDOW_SAMPLES = 512  # 32ms @ 16kHz (Silero VAD v5 표준 윈도우)
+VAD_WINDOW_SAMPLES = 512  # 32ms @ 16kHz (Silero VAD v5/v6 표준 윈도우)
+VAD_CONTEXT_SAMPLES = 64
 CHUNK_MS = (VAD_WINDOW_SAMPLES / SAMPLE_RATE) * 1000.0  # 32.0ms
 MAX_PROMPT_TOKENS = 150
-BASE_LOG_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "log"))
+HARD_SPLIT_SEARCH_CHUNKS = 25  # 약 0.8초 구간에서 최소 에너지 지점 탐색
+
+DEFAULT_ALLOWED_ORIGINS = (
+    "chrome-extension://dfdjadcmbjllnhealejifeoikikncnih",
+    "https://chzzk.naver.com",
+)
+
+
+def _load_allowed_origins() -> Tuple[str, ...]:
+    extra = os.environ.get("CHZZK_ALLOWED_ORIGINS", "").strip()
+    if not extra:
+        return DEFAULT_ALLOWED_ORIGINS
+    merged = list(DEFAULT_ALLOWED_ORIGINS)
+    for item in extra.split(","):
+        cleaned = item.strip().rstrip("/")
+        if cleaned and cleaned not in merged:
+            merged.append(cleaned)
+    return tuple(merged)
+
+
+ALLOWED_ORIGINS = _load_allowed_origins()
+
+
+def is_origin_allowed(origin: Optional[str]) -> bool:
+    cleaned = (origin or "").strip().rstrip("/")
+    # Origin 헤더가 없는 로컬 CLI/테스트 클라이언트는 허용, 브라우저 출처는 화이트리스트 검증
+    if not cleaned:
+        return True
+    return cleaned in ALLOWED_ORIGINS
 
 
 def sanitize_filename_part(name: str, fallback: str, max_len: int = 80) -> str:
@@ -137,7 +203,8 @@ def fetch_chzzk_live_detail(channel_id: str) -> Dict[str, str]:
         )
     return meta
 
-# Whisper 한국어 대표 환각(Hallucination) 문구 목록
+
+# Whisper 한국어/다국어 대표 환각(Hallucination) 문구 목록
 HALLUCINATION_PHRASES = [
     "시청해주셔서 감사합니다",
     "시청해 주셔서 감사합니다",
@@ -154,7 +221,15 @@ HALLUCINATION_PHRASES = [
     "번역 및 자막",
     "다음 영상에서 만나요",
     "끝까지 시청",
+    "thank you for watching",
+    "thanks for watching",
+    "subtitles by",
+    "translated by",
+    "이 시각",
+    "뉴스데스크",
 ]
+
+SHORT_EXACT_HALLUCINATIONS = {"mbc", "kbs", "sbs", "ytn"}
 
 
 def is_hallucination(text: str) -> bool:
@@ -166,9 +241,37 @@ def is_hallucination(text: str) -> bool:
     if re.search(r"(.)\1{6,}", cleaned) or re.search(r"(.{2,4})\1{4,}", cleaned):
         return True
     lowered = cleaned.lower()
+    compact = re.sub(r"[^가-힣a-z0-9]", "", lowered)
+    if compact in SHORT_EXACT_HALLUCINATIONS:
+        return True
     for phrase in HALLUCINATION_PHRASES:
         if phrase.lower() in lowered and len(cleaned) <= len(phrase) + 12:
             return True
+    return False
+
+
+def _normalize_echo_text(text: str) -> str:
+    return re.sub(r"[^가-힣a-z0-9\s]", " ", (text or "").lower()).strip()
+
+
+def is_prompt_echo(text: str, base_prompt: str, avg_no_speech_prob: float) -> bool:
+    """BGM/저음량 구간에서 initial_prompt 내용을 그대로 뱉는 환각(Prompt Echo)을 억제합니다."""
+    if not text or not base_prompt or avg_no_speech_prob < 0.35:
+        return False
+    norm_text = _normalize_echo_text(text)
+    norm_prompt = _normalize_echo_text(base_prompt)
+    if not norm_text or not norm_prompt:
+        return False
+
+    compact_text = norm_text.replace(" ", "")
+    compact_prompt = norm_prompt.replace(" ", "")
+    if len(compact_text) >= 2 and compact_text in compact_prompt:
+        return True
+
+    text_tokens = [tok for tok in norm_text.split() if tok]
+    prompt_tokens = {tok for tok in norm_prompt.split() if tok}
+    if text_tokens and prompt_tokens and all(tok in prompt_tokens for tok in text_tokens):
+        return True
     return False
 
 
@@ -221,6 +324,7 @@ def find_existing_broadcast_log(
 
 class StreamSessionConfig:
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self.language: Optional[str] = "ko"
         self.vad_threshold: float = 0.5
         self.min_silence_ms: int = 450
@@ -239,29 +343,58 @@ class StreamSessionConfig:
         self.open_datetime: datetime = datetime.now()
         self.log_file_path: Optional[str] = None
         self._api_fetched: bool = False
+        self._prompt_version: int = 0
+        self._trimmed_version: int = -1
+        self._cached_prompt: Optional[str] = None
+
+    def mark_prompt_dirty(self) -> None:
+        with self._lock:
+            self._prompt_version += 1
 
     def get_base_prompt(self) -> str:
-        streamer = self.streamer_name if self.streamer_name != "미상_스트리머" else ""
-        title = self.broadcast_title if self.broadcast_title != "제목없음" else ""
-        parts = [
-            p.strip()
-            for p in (streamer, self.category, title, self.custom_prompt)
-            if p and p.strip()
-        ]
-        if parts:
-            return ", ".join(parts)
-        return self.initial_prompt.strip()
+        with self._lock:
+            streamer = self.streamer_name if self.streamer_name != "미상_스트리머" else ""
+            title = self.broadcast_title if self.broadcast_title != "제목없음" else ""
+            parts = [
+                p.strip()
+                for p in (streamer, self.category, title, self.custom_prompt)
+                if p and p.strip()
+            ]
+            if parts:
+                return ", ".join(parts)
+            return self.initial_prompt.strip()
 
     def build_combined_prompt(self) -> Optional[str]:
-        base = self.get_base_prompt()
-        history = " ".join(self.context_sentences).strip()
-        if base and history:
-            return f"{base}. {history}"
-        if base:
-            return base
-        if history:
-            return history
-        return None
+        with self._lock:
+            base = self.get_base_prompt()
+            history = " ".join(self.context_sentences).strip()
+            if base and history:
+                return f"{base}. {history}"
+            if base:
+                return base
+            if history:
+                return history
+            return None
+
+    def update_runtime_settings(self, data: dict) -> None:
+        with self._lock:
+            if "language" in data:
+                self.language = data["language"]
+            if "vad_threshold" in data:
+                self.vad_threshold = float(data["vad_threshold"])
+            if "min_silence_ms" in data:
+                self.min_silence_ms = int(data["min_silence_ms"])
+            if "stream_partial" in data:
+                self.stream_partial = bool(data["stream_partial"])
+            if "initial_prompt" in data:
+                self.initial_prompt = str(data["initial_prompt"] or "")[:300]
+                self._prompt_version += 1
+            if "custom_prompt" in data:
+                self.custom_prompt = str(data.get("custom_prompt") or "").strip()[:200]
+                self._prompt_version += 1
+            if data.get("category"):
+                self.category = str(data.get("category") or "").strip()[:100]
+                self._prompt_version += 1
 
     def update_broadcast_meta(
         self,
@@ -278,25 +411,51 @@ class StreamSessionConfig:
         open_date_str = (open_date_str or "").strip()
         category = (category or "").strip()
 
-        if channel_id:
-            if channel_id != self.channel_id:
+        with self._lock:
+            if channel_id and self.channel_id and channel_id != self.channel_id:
+                logger.info(
+                    f"채널 전환 감지 ({self.channel_id} -> {channel_id}): 메타데이터와 컨텍스트를 초기화합니다."
+                )
+                self.channel_id = channel_id
+                self.streamer_name = "미상_스트리머"
+                self.broadcast_title = "제목없음"
+                self.category = ""
+                self.open_date_str = ""
+                self.open_datetime = datetime.now()
+                self.log_file_path = None
+                self.context_sentences.clear()
                 self._api_fetched = False
-            self.channel_id = channel_id
-        if category:
-            self.category = category[:100]
+                self._prompt_version += 1
+            elif channel_id:
+                self.channel_id = channel_id
 
-        need_streamer = not streamer_name and self.streamer_name in ("", "미상_스트리머")
-        need_title = not broadcast_title and self.broadcast_title in ("", "제목없음")
-        need_open_date = not open_date_str and not self.open_date_str
-        need_category = not category and not self.category
+            if category:
+                self.category = category[:100]
+                self._prompt_version += 1
 
-        if (
-            self.channel_id
-            and (need_streamer or need_title or need_open_date or need_category)
-            and not self._api_fetched
-        ):
-            self._api_fetched = True
-            api_meta = fetch_chzzk_live_detail(self.channel_id)
+            need_streamer = not streamer_name and self.streamer_name in ("", "미상_스트리머")
+            need_title = not broadcast_title and self.broadcast_title in ("", "제목없음")
+            need_open_date = not open_date_str and not self.open_date_str
+            need_category = not category and not self.category
+            target_channel_id = self.channel_id
+            should_fetch_api = (
+                bool(target_channel_id)
+                and (need_streamer or need_title or need_open_date or need_category)
+                and not self._api_fetched
+            )
+            if should_fetch_api:
+                self._api_fetched = True
+
+        # 네트워크 호출은 락 밖에서 실행하여 다른 스레드/추론 블로킹 방지
+        api_meta: Dict[str, str] = {}
+        if should_fetch_api:
+            api_meta = fetch_chzzk_live_detail(target_channel_id)
+
+        with self._lock:
+            # API 대기 중 채널이 또 바뀐 경우 구 응답을 무시
+            if should_fetch_api and self.channel_id != target_channel_id:
+                return
+
             if not open_date_str and api_meta.get("open_date"):
                 open_date_str = api_meta["open_date"]
             if not streamer_name and api_meta.get("streamer"):
@@ -306,88 +465,148 @@ class StreamSessionConfig:
             if not category and api_meta.get("category"):
                 category = api_meta["category"]
 
-        if streamer_name:
-            self.streamer_name = streamer_name
-        if broadcast_title:
-            self.broadcast_title = broadcast_title
-        if category:
-            self.category = category[:100]
+            if streamer_name:
+                self.streamer_name = streamer_name
+            if broadcast_title:
+                self.broadcast_title = broadcast_title
+            if category:
+                self.category = category[:100]
 
-        if open_date_str:
-            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
-                try:
-                    self.open_datetime = datetime.strptime(open_date_str[:19], fmt)
-                    self.open_date_str = open_date_str
-                    break
-                except ValueError:
-                    continue
-        elif uptime_seconds > 0 and not self.open_date_str:
-            self.open_datetime = datetime.now() - timedelta(seconds=int(uptime_seconds))
-            self.open_date_str = self.open_datetime.strftime("%Y-%m-%d %H:%M:%S")
+            if open_date_str:
+                for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+                    try:
+                        self.open_datetime = datetime.strptime(open_date_str[:19], fmt)
+                        self.open_date_str = open_date_str
+                        break
+                    except ValueError:
+                        continue
+            elif uptime_seconds > 0 and not self.open_date_str:
+                self.open_datetime = datetime.now() - timedelta(seconds=int(uptime_seconds))
+                self.open_date_str = self.open_datetime.strftime("%Y-%m-%d %H:%M:%S")
 
-        old_log_path = self.log_file_path
-        safe_streamer = sanitize_filename_part(self.streamer_name, "미상_스트리머", max_len=50)
-        safe_title = sanitize_filename_part(self.broadcast_title, "제목없음", max_len=80)
-        dt = self.open_datetime
-        open_dt_part = (
-            f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d} "
-            f"{dt.hour:02d}\u2236{dt.minute:02d}\u2236{dt.second:02d}"
-        )
-
-        streamer_dir = os.path.join(BASE_LOG_DIR, safe_streamer)
-        os.makedirs(streamer_dir, exist_ok=True)
-        matched = None
-        if safe_streamer != "미상_스트리머":
-            matched = find_existing_broadcast_log(
-                streamer_dir, self.open_datetime, safe_streamer, safe_title
+            old_log_path = self.log_file_path
+            safe_streamer = sanitize_filename_part(self.streamer_name, "미상_스트리머", max_len=50)
+            safe_title = sanitize_filename_part(self.broadcast_title, "제목없음", max_len=80)
+            dt = self.open_datetime
+            open_dt_part = (
+                f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d} "
+                f"{dt.hour:02d}\u2236{dt.minute:02d}\u2236{dt.second:02d}"
             )
-        if matched is not None:
-            matched_dt, new_log_path = matched
-            self.open_datetime = matched_dt
-        else:
-            filename = f"{open_dt_part}, {safe_streamer}, {safe_title}.txt"
-            new_log_path = os.path.join(streamer_dir, filename)
 
-        if (
-            old_log_path
-            and new_log_path != old_log_path
-            and ("미상_스트리머" in old_log_path or "제목없음" in old_log_path)
-            and os.path.isfile(old_log_path)
-        ):
-            try:
-                with open(old_log_path, mode="r", encoding="utf-8") as src:
-                    old_content = src.read()
-                if old_content:
-                    with open(new_log_path, mode="a", encoding="utf-8") as dst:
-                        dst.write(old_content)
-                        dst.flush()
-                os.remove(old_log_path)
-                old_dir = os.path.dirname(old_log_path)
-                if os.path.isdir(old_dir) and not os.listdir(old_dir):
-                    os.rmdir(old_dir)
-                logger.info(f"임시 로그를 정식 파일로 병합했습니다: {new_log_path}")
-            except Exception as migrate_err:
-                logger.warning(f"임시 로그 파일 병합 실패: {migrate_err}")
+            streamer_dir = os.path.join(BASE_LOG_DIR, safe_streamer)
+            os.makedirs(streamer_dir, exist_ok=True)
+            matched = None
+            if safe_streamer != "미상_스트리머":
+                matched = find_existing_broadcast_log(
+                    streamer_dir, self.open_datetime, safe_streamer, safe_title
+                )
+            if matched is not None:
+                matched_dt, new_log_path = matched
+                self.open_datetime = matched_dt
+            else:
+                filename = f"{open_dt_part}, {safe_streamer}, {safe_title}.txt"
+                new_log_path = os.path.join(streamer_dir, filename)
 
-        self.log_file_path = new_log_path
-        base_prompt = self.get_base_prompt()
-        if base_prompt:
-            self.initial_prompt = base_prompt[:300]
+            if (
+                old_log_path
+                and new_log_path != old_log_path
+                and ("미상_스트리머" in old_log_path or "제목없음" in old_log_path)
+                and os.path.isfile(old_log_path)
+            ):
+                try:
+                    with open(old_log_path, mode="r", encoding="utf-8") as src:
+                        old_content = src.read()
+                    if old_content:
+                        with open(new_log_path, mode="a", encoding="utf-8") as dst:
+                            dst.write(old_content)
+                            dst.flush()
+                    os.remove(old_log_path)
+                    old_dir = os.path.dirname(old_log_path)
+                    if os.path.isdir(old_dir) and not os.listdir(old_dir):
+                        os.rmdir(old_dir)
+                    logger.info(f"임시 로그를 정식 파일로 병합했습니다: {new_log_path}")
+                except Exception as migrate_err:
+                    logger.warning(f"임시 로그 파일 병합 실패: {migrate_err}")
+
+            self.log_file_path = new_log_path
+            base_prompt = self.get_base_prompt()
+            if base_prompt:
+                self.initial_prompt = base_prompt[:300]
+            self._prompt_version += 1
 
 
 def append_subtitle_log(config: StreamSessionConfig, text: str) -> None:
-    if not config.log_file_path:
-        config.update_broadcast_meta()
+    with config._lock:
+        if not config.log_file_path:
+            config.update_broadcast_meta()
+        log_path = config.log_file_path
+        open_dt = config.open_datetime
     now = datetime.now()
     now_hms = now.strftime("%H:%M:%S")
-    elapsed_sec = max(0, int((now - config.open_datetime).total_seconds()))
+    elapsed_sec = max(0, int((now - open_dt).total_seconds()))
     hours, rem = divmod(elapsed_sec, 3600)
     minutes, seconds = divmod(rem, 60)
     elapsed_hms = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
     line = f"{now_hms}-{elapsed_hms}-{text}\n"
-    with open(config.log_file_path, mode="a", encoding="utf-8") as f:
+    with open(log_path, mode="a", encoding="utf-8") as f:
         f.write(line)
         f.flush()
+
+
+class SileroOnnxStreamingVad:
+    """
+    faster-whisper 내장 silero_vad_v6.onnx(ONNX Runtime) 세션을 공유하면서
+    스트리밍 세션별 LSTM 상태(h, c / context)만 가볍게 분리 유지합니다.
+    """
+
+    def __init__(self, session=None) -> None:
+        if session is None:
+            session = get_vad_model().session
+        self.session = session
+        input_names = [inp.name for inp in self.session.get_inputs()]
+        self._is_v6 = "h" in input_names and "c" in input_names
+        self.reset_states()
+
+    def reset_states(self) -> None:
+        self._h = np.zeros((1, 1, 128), dtype=np.float32)
+        self._c = np.zeros((1, 1, 128), dtype=np.float32)
+        self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._context = np.zeros((1, VAD_CONTEXT_SAMPLES), dtype=np.float32)
+
+    def predict(self, chunk: np.ndarray, sample_rate: int = SAMPLE_RATE) -> float:
+        x = np.asarray(chunk, dtype=np.float32).reshape(1, -1)
+        if x.shape[1] != VAD_WINDOW_SAMPLES:
+            raise ValueError(
+                f"Expected {VAD_WINDOW_SAMPLES} samples, got {x.shape[1]}"
+            )
+        inp = np.concatenate([self._context, x], axis=1)
+        if self._is_v6:
+            out, h_next, c_next = self.session.run(
+                None,
+                {"input": inp, "h": self._h, "c": self._c},
+            )
+            self._h = h_next
+            self._c = c_next
+        else:
+            out, state_next = self.session.run(
+                None,
+                {
+                    "input": inp,
+                    "state": self._state,
+                    "sr": np.array(sample_rate, dtype=np.int64),
+                },
+            )
+            self._state = state_next
+        self._context = inp[:, -VAD_CONTEXT_SAMPLES:]
+        return float(np.asarray(out).ravel()[0])
+
+
+def get_effective_partial_interval_ms(base_interval_ms: int, conn_count: int) -> int:
+    if conn_count >= 3:
+        return max(base_interval_ms, 1100)
+    if conn_count == 2:
+        return max(base_interval_ms, 800)
+    return base_interval_ms
 
 
 class SileroStreamSegmenter:
@@ -397,9 +616,9 @@ class SileroStreamSegmenter:
     - 발화 종료 시에는 전체 문장 오디오('final')를 반환합니다.
     """
 
-    def __init__(self, config: StreamSessionConfig) -> None:
+    def __init__(self, config: StreamSessionConfig, vad_session=None) -> None:
         self.config = config
-        self.vad_model = load_silero_vad(onnx=False)
+        self.vad_model = SileroOnnxStreamingVad(session=vad_session)
         self.utterance_id: int = 0
         self.reset()
 
@@ -407,13 +626,17 @@ class SileroStreamSegmenter:
         self.vad_model.reset_states()
         self.remainder = np.zeros(0, dtype=np.float32)
         self.pre_roll: Deque[np.ndarray] = deque(maxlen=8)
+        self.pre_roll_probs: Deque[float] = deque(maxlen=8)
         self.speech_chunks: List[np.ndarray] = []
+        self.speech_probs: List[float] = []
         self.in_speech: bool = False
         self.silence_chunks: int = 0
         self.active_speech_chunks: int = 0
         self.chunks_since_last_partial: int = 0
 
-    def process_pcm_int16(self, raw_bytes: bytes) -> List[Tuple[str, int, np.ndarray]]:
+    def process_pcm_int16(
+        self, raw_bytes: bytes, active_connections: int = 1
+    ) -> List[Tuple[str, int, np.ndarray]]:
         if not raw_bytes:
             return []
         pcm_int16 = np.frombuffer(raw_bytes, dtype=np.int16)
@@ -428,34 +651,45 @@ class SileroStreamSegmenter:
         while offset + VAD_WINDOW_SAMPLES <= total:
             chunk = samples[offset : offset + VAD_WINDOW_SAMPLES]
             offset += VAD_WINDOW_SAMPLES
-            ev = self._process_window(chunk)
+            ev = self._process_window(chunk, active_connections=active_connections)
             if ev is not None:
                 events.append(ev)
 
         self.remainder = samples[offset:]
         return events
 
-    def _process_window(self, chunk: np.ndarray) -> Optional[Tuple[str, int, np.ndarray]]:
-        with torch.no_grad():
-            tensor_chunk = torch.from_numpy(chunk)
-            speech_prob = float(self.vad_model(tensor_chunk, SAMPLE_RATE).item())
+    def _process_window(
+        self, chunk: np.ndarray, active_connections: int = 1
+    ) -> Optional[Tuple[str, int, np.ndarray]]:
+        speech_prob = self.vad_model.predict(chunk, SAMPLE_RATE)
 
-        start_th = self.config.vad_threshold
+        with self.config._lock:
+            start_th = self.config.vad_threshold
+            min_silence_ms = self.config.min_silence_ms
+            min_speech_ms = self.config.min_speech_ms
+            max_speech_s = self.config.max_speech_s
+            stream_partial = self.config.stream_partial
+            base_partial_ms = self.config.partial_interval_ms
+
         stop_th = max(0.15, start_th - 0.15)
 
         if not self.in_speech:
             self.pre_roll.append(chunk)
+            self.pre_roll_probs.append(speech_prob)
             if speech_prob >= start_th:
                 self.in_speech = True
                 self.utterance_id += 1
                 self.speech_chunks = list(self.pre_roll)
+                self.speech_probs = list(self.pre_roll_probs)
                 self.pre_roll.clear()
+                self.pre_roll_probs.clear()
                 self.silence_chunks = 0
                 self.active_speech_chunks = 1
                 self.chunks_since_last_partial = 0
             return None
 
         self.speech_chunks.append(chunk)
+        self.speech_probs.append(speech_prob)
         self.chunks_since_last_partial += 1
 
         if speech_prob >= stop_th:
@@ -468,34 +702,79 @@ class SileroStreamSegmenter:
         silence_duration_ms = self.silence_chunks * CHUNK_MS
         active_speech_ms = self.active_speech_chunks * CHUNK_MS
 
-        is_silence_end = silence_duration_ms >= self.config.min_silence_ms
+        is_silence_end = silence_duration_ms >= min_silence_ms
         is_soft_split = total_duration_ms >= 3500 and silence_duration_ms >= 160
-        is_hard_split = total_duration_ms >= (self.config.max_speech_s * 1000.0)
+        is_hard_split = total_duration_ms >= (max_speech_s * 1000.0)
 
-        if is_silence_end or is_soft_split or is_hard_split:
+        if is_hard_split and not is_silence_end and not is_soft_split:
+            total_chunks = len(self.speech_chunks)
+            search_start = max(1, total_chunks - HARD_SPLIT_SEARCH_CHUNKS)
+            search_end = max(search_start + 1, total_chunks - 1)
+            best_idx = search_start
+            best_key: Optional[Tuple[float, float]] = None
+            for idx in range(search_start, search_end):
+                c = self.speech_chunks[idx]
+                rms = float(np.sqrt(np.mean(np.square(c))))
+                key = (self.speech_probs[idx], rms)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_idx = idx
+
+            segment = np.concatenate(self.speech_chunks[:best_idx])
+            utt_id = self.utterance_id
+            left_active_ms = (
+                sum(1 for p in self.speech_probs[:best_idx] if p >= stop_th) * CHUNK_MS
+            )
+
+            tail_chunks = self.speech_chunks[best_idx:]
+            tail_probs = self.speech_probs[best_idx:]
+            self.utterance_id += 1
+            self.in_speech = True
+            self.speech_chunks = tail_chunks
+            self.speech_probs = tail_probs
+            self.active_speech_chunks = sum(1 for p in tail_probs if p >= stop_th)
+            trailing_silence = 0
+            for p in reversed(tail_probs):
+                if p < stop_th:
+                    trailing_silence += 1
+                else:
+                    break
+            self.silence_chunks = trailing_silence
+            self.chunks_since_last_partial = 0
+            self.pre_roll.clear()
+            self.pre_roll_probs.clear()
+            # 발화 도중 강제 분할에서는 VAD LSTM 상태를 유지해 직후 음절 누락을 방지합니다.
+
+            if left_active_ms < min_speech_ms:
+                return None
+            return ("final", utt_id, segment)
+
+        if is_silence_end or is_soft_split:
             segment = np.concatenate(self.speech_chunks)
             utt_id = self.utterance_id
-            overlap_chunks = self.speech_chunks[-5:] if is_hard_split else []
 
             self.in_speech = False
             self.speech_chunks = []
+            self.speech_probs = []
             self.silence_chunks = 0
             self.active_speech_chunks = 0
             self.chunks_since_last_partial = 0
             self.pre_roll.clear()
-            for c in overlap_chunks:
-                self.pre_roll.append(c)
-            self.vad_model.reset_states()
+            self.pre_roll_probs.clear()
+            if is_silence_end:
+                self.vad_model.reset_states()
 
-            if active_speech_ms < self.config.min_speech_ms:
+            if active_speech_ms < min_speech_ms:
                 return None
             return ("final", utt_id, segment)
 
-        # 발화 진행 중: 일정 주기(기본 550ms)마다 누적된 오디오 전체를 중간 추론('partial')
+        effective_partial_ms = get_effective_partial_interval_ms(
+            base_partial_ms, active_connections
+        )
         if (
-            self.config.stream_partial
+            stream_partial
             and active_speech_ms >= 450
-            and (self.chunks_since_last_partial * CHUNK_MS) >= self.config.partial_interval_ms
+            and (self.chunks_since_last_partial * CHUNK_MS) >= effective_partial_ms
         ):
             self.chunks_since_last_partial = 0
             partial_segment = np.concatenate(self.speech_chunks)
@@ -547,12 +826,19 @@ class WhisperEngine:
 
     def trim_context_to_budget(
         self, config: StreamSessionConfig, max_tokens: int = MAX_PROMPT_TOKENS
-    ) -> None:
-        while config.context_sentences:
-            prompt = config.build_combined_prompt()
-            if not prompt or self.count_tokens(prompt) <= max_tokens:
-                break
-            config.context_sentences.popleft()
+    ) -> Optional[str]:
+        with config._lock:
+            if config._trimmed_version == config._prompt_version:
+                return config._cached_prompt
+            while config.context_sentences:
+                prompt = config.build_combined_prompt()
+                if not prompt or self.count_tokens(prompt) <= max_tokens:
+                    break
+                config.context_sentences.popleft()
+            cached = config.build_combined_prompt()
+            config._cached_prompt = cached
+            config._trimmed_version = config._prompt_version
+            return cached
 
     def add_final_sentence_to_context(
         self, config: StreamSessionConfig, text: str
@@ -560,10 +846,12 @@ class WhisperEngine:
         cleaned = (text or "").strip()
         if not cleaned:
             return
-        if config.context_sentences and config.context_sentences[-1] == cleaned:
-            return
-        config.context_sentences.append(cleaned)
-        self.trim_context_to_budget(config, MAX_PROMPT_TOKENS)
+        with config._lock:
+            if config.context_sentences and config.context_sentences[-1] == cleaned:
+                return
+            config.context_sentences.append(cleaned)
+            config._prompt_version += 1
+            self.trim_context_to_budget(config, MAX_PROMPT_TOKENS)
 
     def transcribe_sync(
         self,
@@ -578,9 +866,14 @@ class WhisperEngine:
             return None
 
         t0 = time.perf_counter()
-        lang = config.language if config.language and config.language != "auto" else None
-        self.trim_context_to_budget(config, MAX_PROMPT_TOKENS)
-        prompt = config.build_combined_prompt()
+        with config._lock:
+            lang = (
+                config.language
+                if config.language and config.language != "auto"
+                else None
+            )
+            base_prompt = config.get_base_prompt()
+            prompt = self.trim_context_to_budget(config, MAX_PROMPT_TOKENS)
 
         segments, info = self.model.transcribe(
             audio,
@@ -600,15 +893,26 @@ class WhisperEngine:
         )
 
         texts = []
+        no_speech_probs = []
         for seg in segments:
             if seg.no_speech_prob > 0.70:
                 continue
             t = seg.text.strip()
             if t and not is_hallucination(t):
                 texts.append(t)
+                no_speech_probs.append(float(seg.no_speech_prob))
 
         final_text = " ".join(texts).strip()
         if not final_text or is_hallucination(final_text):
+            return None
+
+        avg_no_speech = (
+            sum(no_speech_probs) / len(no_speech_probs) if no_speech_probs else 0.0
+        )
+        if is_prompt_echo(final_text, base_prompt, avg_no_speech):
+            logger.debug(
+                f"프롬프트 에코 환각 필터링 (no_speech={avg_no_speech:.2f}): {final_text}"
+            )
             return None
 
         latency_ms = int((time.perf_counter() - t0) * 1000)
@@ -624,11 +928,11 @@ class WhisperEngine:
         }
 
 
-SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
-LOCK_FILE = os.path.join(SERVER_DIR, ".server_starting.lock")
-
 whisper_engine: Optional[WhisperEngine] = None
+shared_vad_session = None
+uvicorn_server: Optional[uvicorn.Server] = None
 active_ws_count: int = 0
+pending_finals: int = 0
 last_activity_time: float = time.monotonic()
 idle_timeout_sec: int = 30
 
@@ -652,8 +956,8 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="Chzzk Live Subtitle Local Server", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
+    allow_origins=list(ALLOWED_ORIGINS),
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -670,13 +974,19 @@ async def idle_shutdown_monitor():
         idle_elapsed = time.monotonic() - last_activity_time
         if idle_elapsed >= idle_timeout_sec:
             logger.info(
-                f"{idle_timeout_sec}초 동안 활성 치지직 연결이 없어 로컬 서버를 자동 종료합니다."
+                f"{idle_timeout_sec}초 동안 활성 치지직 연결이 없어 로컬 서버를 정상 종료합니다."
             )
             for handler in logging.getLogger().handlers:
                 try:
                     handler.flush()
                 except Exception:
                     pass
+            if uvicorn_server is not None:
+                uvicorn_server.should_exit = True
+                for _ in range(30):
+                    await asyncio.sleep(0.1)
+                    if not uvicorn_server.started:
+                        return
             await asyncio.sleep(0.2)
             os._exit(0)
 
@@ -689,6 +999,7 @@ async def health_check():
         "device": whisper_engine.device if whisper_engine else None,
         "compute_type": whisper_engine.compute_type if whisper_engine else None,
         "active_ws": active_ws_count,
+        "pending_finals": pending_finals,
         "idle_timeout": idle_timeout_sec,
     }
 
@@ -706,12 +1017,20 @@ async def heartbeat():
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
-    global active_ws_count, last_activity_time
+    global active_ws_count, pending_finals, last_activity_time
+    origin = ws.headers.get("origin")
+    if not is_origin_allowed(origin):
+        logger.warning(f"허용되지 않은 WebSocket Origin 차단: {origin}")
+        await ws.close(code=1008)
+        return
+
     await ws.accept()
     active_ws_count += 1
     last_activity_time = time.monotonic()
     config = StreamSessionConfig()
-    segmenter = await asyncio.to_thread(SileroStreamSegmenter, config)
+    segmenter = await asyncio.to_thread(
+        SileroStreamSegmenter, config, shared_vad_session
+    )
     final_queue: asyncio.Queue[Tuple[int, np.ndarray]] = asyncio.Queue(maxsize=3)
     latest_partial: Optional[Tuple[int, np.ndarray]] = None
     last_finalized_id: int = -1
@@ -728,6 +1047,7 @@ async def websocket_endpoint(ws: WebSocket):
 
     async def final_worker():
         nonlocal last_finalized_id
+        global pending_finals
         while not closed:
             utt_id, audio_segment = await final_queue.get()
             last_finalized_id = max(last_finalized_id, utt_id)
@@ -755,6 +1075,7 @@ async def websocket_endpoint(ws: WebSocket):
             except Exception as err:
                 logger.error(f"확정 자막 추론 오류: {err}")
             finally:
+                pending_finals = max(0, pending_finals - 1)
                 final_queue.task_done()
 
     async def partial_worker():
@@ -764,14 +1085,18 @@ async def websocket_endpoint(ws: WebSocket):
             partial_event.clear()
             if closed or latest_partial is None:
                 continue
-            # 확정 자막이 대기 중이면 중간(partial) 추론은 건너뛰어 지연 방지
-            # (다른 방송이 잠깐 GPU 락을 쥐고 있는 경우에는 락 대기 후 최신 스냅샷 추론)
-            if not final_queue.empty():
+            # 어느 탭이든 확정 자막(final)이 대기 중이면 중간 추론을 양보해 지연 방지
+            if not final_queue.empty() or pending_finals > 0:
                 continue
 
             try:
                 async with whisper_engine.lock:
-                    if closed or latest_partial is None or not final_queue.empty():
+                    if (
+                        closed
+                        or latest_partial is None
+                        or not final_queue.empty()
+                        or pending_finals > 0
+                    ):
                         continue
                     utt_id, audio_snapshot = latest_partial
                     latest_partial = None
@@ -788,6 +1113,7 @@ async def websocket_endpoint(ws: WebSocket):
                     result
                     and not closed
                     and final_queue.empty()
+                    and pending_finals == 0
                     and utt_id > last_finalized_id
                 ):
                     logger.info(
@@ -812,20 +1138,7 @@ async def websocket_endpoint(ws: WebSocket):
                     data = json.loads(message["text"])
                     msg_type = data.get("type")
                     if msg_type == "config":
-                        if "language" in data:
-                            config.language = data["language"]
-                        if "vad_threshold" in data:
-                            config.vad_threshold = float(data["vad_threshold"])
-                        if "min_silence_ms" in data:
-                            config.min_silence_ms = int(data["min_silence_ms"])
-                        if "stream_partial" in data:
-                            config.stream_partial = bool(data["stream_partial"])
-                        if "initial_prompt" in data:
-                            config.initial_prompt = str(data["initial_prompt"])[:300]
-                        if "custom_prompt" in data:
-                            config.custom_prompt = str(data.get("custom_prompt") or "").strip()[:200]
-                        if data.get("category"):
-                            config.category = str(data.get("category") or "").strip()[:100]
+                        config.update_runtime_settings(data)
                         await asyncio.to_thread(
                             config.update_broadcast_meta,
                             data.get("channel_id", ""),
@@ -848,16 +1161,25 @@ async def websocket_endpoint(ws: WebSocket):
                     pass
 
             elif "bytes" in message and message["bytes"] is not None:
-                events = segmenter.process_pcm_int16(message["bytes"])
+                events = await asyncio.to_thread(
+                    segmenter.process_pcm_int16,
+                    message["bytes"],
+                    active_ws_count,
+                )
                 for ev_type, utt_id, seg in events:
                     if ev_type == "final":
                         latest_partial = None
                         if final_queue.full():
                             try:
-                                _ = final_queue.get_nowait()
+                                dropped_id, _ = final_queue.get_nowait()
                                 final_queue.task_done()
+                                pending_finals = max(0, pending_finals - 1)
+                                logger.warning(
+                                    f"확정 자막 큐 포화로 오래된 발화(#{dropped_id})를 건너뜁니다."
+                                )
                             except asyncio.QueueEmpty:
                                 pass
+                        pending_finals += 1
                         await final_queue.put((utt_id, seg))
                     elif ev_type == "partial":
                         if utt_id > last_finalized_id:
@@ -872,6 +1194,13 @@ async def websocket_endpoint(ws: WebSocket):
         closed = True
         active_ws_count = max(0, active_ws_count - 1)
         last_activity_time = time.monotonic()
+        while not final_queue.empty():
+            try:
+                _ = final_queue.get_nowait()
+                final_queue.task_done()
+                pending_finals = max(0, pending_finals - 1)
+            except asyncio.QueueEmpty:
+                break
         logger.info(f"WebSocket 세션 정리 완료 (남은 활성 연결: {active_ws_count})")
         final_task.cancel()
         partial_task.cancel()
@@ -883,12 +1212,12 @@ def detect_default_device() -> str:
             return "cuda"
     except Exception:
         pass
-    return "cuda" if torch.cuda.is_available() else "cpu"
+    return "cpu"
 
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Chzzk Live Subtitles Local Server (Silero VAD + faster-whisper large-v3-turbo INT8)"
+        description="Chzzk Live Subtitles Local Server (Silero VAD ONNX + faster-whisper large-v3-turbo INT8)"
     )
     parser.add_argument(
         "--model",
@@ -923,14 +1252,14 @@ def parse_args():
 if __name__ == "__main__":
     args = parse_args()
     idle_timeout_sec = max(0, int(args.idle_timeout))
-    # 서버 시작 시 VAD 및 Whisper 모델을 미리 초기화하고 웜업
-    _ = load_silero_vad(onnx=False)
+    # 서버 시작 시 공유 ONNX Silero VAD 세션과 Whisper 모델을 미리 초기화
+    shared_vad_session = get_vad_model().session
     whisper_engine = WhisperEngine(
         model_id=args.model,
         device=args.device,
         compute_type=args.compute_type,
     )
-    uvicorn.run(
+    uvicorn_config = uvicorn.Config(
         app,
         host=args.host,
         port=args.port,
@@ -938,3 +1267,5 @@ if __name__ == "__main__":
         ws_ping_interval=20,
         ws_ping_timeout=30,
     )
+    uvicorn_server = uvicorn.Server(uvicorn_config)
+    uvicorn_server.run()

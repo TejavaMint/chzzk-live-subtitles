@@ -7,6 +7,7 @@ const vadInput = document.getElementById("vadThreshold");
 const vadVal = document.getElementById("vadVal");
 const autoStartInput = document.getElementById("autoStart");
 const streamPartialInput = document.getElementById("streamPartial");
+const lockOverlayInput = document.getElementById("lockOverlay");
 const customPromptInput = document.getElementById("customPrompt");
 const channelHintLabel = document.getElementById("channelHintLabel");
 const toggleBtn = document.getElementById("toggleBtn");
@@ -18,6 +19,8 @@ let currentChannelId = "";
 let channelPrompts = {};
 let fallbackCustomPrompt = "";
 let promptSaveTimer = null;
+let sliderSaveTimer = null;
+let statePollTimer = null;
 
 function extractChannelIdFromUrl(url) {
   if (!url) return "";
@@ -41,6 +44,7 @@ function getCurrentSettings() {
     vadThreshold: Number(vadInput.value),
     autoStart: Boolean(autoStartInput.checked),
     streamPartial: Boolean(streamPartialInput.checked),
+    lockOverlay: Boolean(lockOverlayInput.checked),
     customPrompt: fallbackCustomPrompt,
     channelPrompts: { ...channelPrompts }
   };
@@ -53,6 +57,14 @@ function saveSettings() {
     type: "UPDATE_SETTINGS",
     settings
   }).catch(() => {});
+}
+
+function scheduleSaveSettings(delayMs = 120) {
+  if (sliderSaveTimer) clearTimeout(sliderSaveTimer);
+  sliderSaveTimer = setTimeout(() => {
+    sliderSaveTimer = null;
+    saveSettings();
+  }, delayMs);
 }
 
 function renderState(state) {
@@ -68,6 +80,19 @@ function renderState(state) {
     toggleBtn.textContent = "자막 시작하기";
     toggleBtn.classList.remove("is-active");
   }
+}
+
+async function refreshState() {
+  if (!currentTabId) return;
+  try {
+    const state = await chrome.runtime.sendMessage({
+      type: "GET_STATE",
+      tabId: currentTabId
+    });
+    if (state) {
+      renderState(state);
+    }
+  } catch (_) {}
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
@@ -97,6 +122,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (typeof s.streamPartial === "boolean") {
       streamPartialInput.checked = s.streamPartial;
     }
+    if (typeof s.lockOverlay === "boolean") {
+      lockOverlayInput.checked = s.lockOverlay;
+    }
     if (s.channelPrompts && typeof s.channelPrompts === "object") {
       channelPrompts = { ...s.channelPrompts };
     }
@@ -123,15 +151,51 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   renderState(state);
+
+  if (statePollTimer) clearInterval(statePollTimer);
+  statePollTimer = setInterval(refreshState, 1500);
+});
+
+window.addEventListener("unload", () => {
+  if (statePollTimer) {
+    clearInterval(statePollTimer);
+    statePollTimer = null;
+  }
+  if (sliderSaveTimer) {
+    clearTimeout(sliderSaveTimer);
+    sliderSaveTimer = null;
+    saveSettings();
+  }
+  if (promptSaveTimer) {
+    clearTimeout(promptSaveTimer);
+    promptSaveTimer = null;
+    saveSettings();
+  }
 });
 
 fontSizeInput.addEventListener("input", () => {
   fontSizeVal.textContent = fontSizeInput.value;
+  scheduleSaveSettings(120);
+});
+
+fontSizeInput.addEventListener("change", () => {
+  if (sliderSaveTimer) {
+    clearTimeout(sliderSaveTimer);
+    sliderSaveTimer = null;
+  }
   saveSettings();
 });
 
 vadInput.addEventListener("input", () => {
   vadVal.textContent = Number(vadInput.value).toFixed(2);
+  scheduleSaveSettings(120);
+});
+
+vadInput.addEventListener("change", () => {
+  if (sliderSaveTimer) {
+    clearTimeout(sliderSaveTimer);
+    sliderSaveTimer = null;
+  }
   saveSettings();
 });
 
@@ -150,36 +214,45 @@ customPromptInput.addEventListener("change", () => {
 
 autoStartInput.addEventListener("change", saveSettings);
 streamPartialInput.addEventListener("change", saveSettings);
+lockOverlayInput.addEventListener("change", saveSettings);
 languageSelect.addEventListener("change", saveSettings);
 serverUrlInput.addEventListener("change", saveSettings);
 
 toggleBtn.addEventListener("click", async () => {
-  saveSettings();
-  const [activeTab] = await chrome.tabs.query({
-    active: true,
-    currentWindow: true
-  });
-  const tabId = (activeTab && activeTab.id) || currentTabId;
+  if (toggleBtn.disabled) return;
+  toggleBtn.disabled = true;
+  try {
+    saveSettings();
+    const [activeTab] = await chrome.tabs.query({
+      active: true,
+      currentWindow: true
+    });
+    const tabId = (activeTab && activeTab.id) || currentTabId;
 
-  if (isCapturing) {
+    if (isCapturing) {
+      const res = await chrome.runtime.sendMessage({
+        type: "STOP_CAPTURE",
+        tabId
+      });
+      renderState(res && res.state);
+      return;
+    }
+
+    if (!tabId) {
+      statusText.textContent = "활성 탭을 찾을 수 없습니다.";
+      return;
+    }
+
+    statusText.textContent = "연결 중...";
     const res = await chrome.runtime.sendMessage({
-      type: "STOP_CAPTURE",
-      tabId
+      type: "START_CAPTURE",
+      tabId,
+      settings: getCurrentSettings()
     });
     renderState(res && res.state);
-    return;
+  } catch (err) {
+    statusText.textContent = `오류: ${err && err.message ? err.message : "요청 실패"}`;
+  } finally {
+    toggleBtn.disabled = false;
   }
-
-  if (!tabId) {
-    statusText.textContent = "활성 탭을 찾을 수 없습니다.";
-    return;
-  }
-
-  statusText.textContent = "연결 중...";
-  const res = await chrome.runtime.sendMessage({
-    type: "START_CAPTURE",
-    tabId,
-    settings: getCurrentSettings()
-  });
-  renderState(res && res.state);
 });

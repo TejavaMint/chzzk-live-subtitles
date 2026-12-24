@@ -2,7 +2,7 @@
 #chzzk-ai-subtitle-overlay {
   position: absolute;
   left: 50%;
-  bottom: 68px;
+  bottom: 8%;
   transform: translateX(-50%);
   z-index: 2147483647;
   max-width: 82%;
@@ -19,9 +19,14 @@
   opacity: 1;
 }
 
+#chzzk-ai-subtitle-overlay.is-locked {
+  pointer-events: none;
+  cursor: default;
+}
+
 #chzzk-ai-subtitle-overlay.is-body-fallback {
   position: fixed;
-  bottom: 84px;
+  bottom: 10%;
 }
 
 #chzzk-ai-subtitle-overlay .chzzk-sub-box {
@@ -53,16 +58,4 @@
 
 #chzzk-ai-subtitle-overlay .chzzk-sub-curr.is-partial {
   color: #d6fff0;
-}
-
-#chzzk-ai-subtitle-overlay .chzzk-sub-badge {
-  display: inline-block;
-  margin-left: 8px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: rgba(0, 255, 163, 0.16);
-  color: #00ffa3;
-  font-size: 11px;
-  font-weight: 600;
-  vertical-align: middle;
 }

@@ -69,6 +69,7 @@ function connectWebSocketForSession(session) {
 
   const settings = session.settings || {};
   const serverUrl = settings.serverUrl || "ws://127.0.0.1:8765/ws";
+  session.connectedServerUrl = serverUrl;
   let openedOnce = false;
   let ws;
 
@@ -161,6 +162,7 @@ async function startCaptureForTab(tabId, streamId, settings) {
     audioContext: null,
     workletNode: null,
     websocket: null,
+    connectedServerUrl: "",
     settings: settings || {},
     isStopping: false,
     reconnectTimer: null,
@@ -272,6 +274,17 @@ async function stopAllCaptures() {
   await Promise.all(tabIds.map((tid) => stopCaptureForTab(tid)));
 }
 
+function applyConfigUpdate(session, newSettings) {
+  const prevUrl = session.connectedServerUrl || (session.settings && session.settings.serverUrl) || "ws://127.0.0.1:8765/ws";
+  session.settings = { ...session.settings, ...newSettings };
+  const nextUrl = (session.settings && session.settings.serverUrl) || "ws://127.0.0.1:8765/ws";
+  if (nextUrl !== prevUrl) {
+    connectWebSocketForSession(session);
+  } else {
+    sendWsConfig(session);
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.target !== "offscreen") {
     return false;
@@ -299,13 +312,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.tabId !== undefined && message.tabId !== null) {
       const session = sessions.get(message.tabId);
       if (session) {
-        session.settings = { ...session.settings, ...newSettings };
-        sendWsConfig(session);
+        applyConfigUpdate(session, newSettings);
       }
     } else {
       for (const session of sessions.values()) {
-        session.settings = { ...session.settings, ...newSettings };
-        sendWsConfig(session);
+        applyConfigUpdate(session, newSettings);
       }
     }
     sendResponse({ ok: true });
